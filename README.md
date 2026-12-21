@@ -124,3 +124,19 @@ Once the attempts run out, `onDisconnect` fires a second time with `willReconnec
 happens on its own after that, but a wake-up or a manual `reconnectIfDisconnected()` still reconnects.
 
 Pass `reconnect: false` to `Bridge.create()` or `Bridge.join()` to disable automatic reconnection.
+
+### Envelope versions
+
+Each message travels in an encrypted envelope. A session uses one envelope version from start to finish.
+
+- **Version 2**: `0x02 | nonce (12 bytes) | ciphertext | tag (16 bytes)`, AES-256-GCM. Every message and every chunk gets a random nonce. Each direction has its own key, `HKDF-SHA256(x coordinate of the ECDH point, salt = creator public key | joiner public key, info = "obsidion-bridge v2 creator-to-joiner" or "obsidion-bridge v2 joiner-to-creator")`. The additional authenticated data is `0x02 | direction (0x01 creator to joiner, 0x02 joiner to creator) | id of the outer JSON-RPC message`.
+- **Version 1**: `ciphertext | tag`, with one key and one nonce for the whole session.
+
+The joiner chooses the version and announces it in its handshake:
+
+- A creator's `connectionString` carries `bv=2`, and `Bridge.join` follows it. A connection string with no `bv` gets version 1.
+- A joiner that builds its own connection string passes `envelopeVersion` to `Bridge.join`. Take the version from the channel that delivered the creator's public key, such as a QR code, and not from the bridge.
+- A creator accepts both versions. Pass `minEnvelopeVersion: 2` to `Bridge.create` to refuse version 1 joiners.
+- A creator that resumes a session passes the session's `envelopeVersion`, which `getEnvelopeVersion()` returned before.
+
+`tests/vectors/envelope-v2.json` holds test vectors for other implementations.

@@ -7,6 +7,13 @@ export interface KeyPair {
 }
 
 /**
+ * How the messages of a session are encrypted.
+ * 1: one key and one nonce for the whole session.
+ * 2: one key per direction and a random nonce per message.
+ */
+export type EnvelopeVersion = 1 | 2
+
+/**
  * Bridge event types
  */
 export enum BridgeEventType {
@@ -110,4 +117,6 @@ export interface BridgeOptions {
   originOnConnect?: boolean
   pinOrigin?: boolean
   replayFrom?: number
+  envelopeVersion?: EnvelopeVersion
+  minEnvelopeVersion?: EnvelopeVersion
 }

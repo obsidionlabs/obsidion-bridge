@@ -1,6 +1,6 @@
 import { beforeEach, describe, test, expect, mock, setDefaultTimeout } from "bun:test"
-import { bytesToHex } from "@noble/ciphers/utils"
-import { encrypt, getSharedSecret } from "../src/encryption"
+import { bytesToHex, hexToBytes } from "@noble/ciphers/utils"
+import { SessionCipher } from "../src/encryption"
 import { getEncryptedJsonPayload } from "../src/json-rpc"
 import { Bridge, BridgeInterface, CreateOptions, JoinOptions } from "../src"
 import { mockWebSocket, MockWebSocket, waitForCallback, delay, BRIDGE_URL } from "./helpers"
@@ -44,8 +44,14 @@ describe("Duplicate delivery", () => {
     creator.onSecureMessage((message) => received.push(message))
 
     const payload = randomPayload(1024 * 256)
-    const sharedSecret = getSharedSecret(joiner.getKeyPair().privateKey, creator.getPublicKey())
-    const { chunks } = await getEncryptedJsonPayload("proof", { payload }, sharedSecret, creator.bridgeId)
+    const joinerCipher = SessionCipher.forSession({
+      version: joiner.getEnvelopeVersion(),
+      role: "joiner",
+      bridgeId: creator.bridgeId,
+      ...joiner.getKeyPair(),
+      remotePublicKey: hexToBytes(creator.getPublicKey()),
+    })
+    const { chunks } = await getEncryptedJsonPayload("proof", { payload }, joinerCipher)
     expect(chunks.length).toBeGreaterThan(1)
 
     deliver(creator, ...chunks)
@@ -62,15 +68,21 @@ describe("Duplicate delivery", () => {
     original.close()
 
     const joinerKeyPair = await Bridge.generateKeyPair()
-    const sharedSecret = getSharedSecret(joinerKeyPair.privateKey, keyPair.publicKey)
-    const greeting = Buffer.from(await encrypt("hello", sharedSecret, bridgeId)).toString("hex")
+    const joinerCipher = SessionCipher.forSession({
+      version: 2,
+      role: "joiner",
+      bridgeId,
+      ...joinerKeyPair,
+      remotePublicKey: keyPair.publicKey,
+    })
+    const greeting = Buffer.from(await joinerCipher.encrypt("hello", "handshake-1")).toString("hex")
     const handshake = JSON.stringify({
       jsonrpc: "2.0",
       id: "handshake-1",
       method: "handshake",
-      params: { pubkey: bytesToHex(joinerKeyPair.publicKey), greeting },
+      params: { pubkey: bytesToHex(joinerKeyPair.publicKey), greeting, v: 2 },
     })
-    const { chunks } = await getEncryptedJsonPayload("proof", { payload: "p" }, sharedSecret, bridgeId)
+    const { chunks } = await getEncryptedJsonPayload("proof", { payload: "p" }, joinerCipher)
 
     const received: any[] = []
     const errors: string[] = []

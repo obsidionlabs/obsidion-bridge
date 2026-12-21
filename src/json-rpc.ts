@@ -1,4 +1,4 @@
-import { encrypt } from "./encryption"
+import type { SessionCipher } from "./encryption"
 import { WebSocketClient } from "./websocket"
 import { generateRandomId } from "./utils"
 import debug from "debug"
@@ -23,32 +23,34 @@ export interface JsonRpcResponse {
   result: any
 }
 
-export function createJsonRpcRequest(method: string, params: any): JsonRpcRequest {
-  const id = generateRandomId(16) // 16 bytes = 32 hex characters
-
+export function createJsonRpcRequest(method: string, params: any, id = generateRandomId(16)): JsonRpcRequest {
   return { jsonrpc: "2.0", id, method, params }
+}
+
+async function createEncryptedMessageRequest(message: string, cipher: SessionCipher): Promise<JsonRpcRequest> {
+  const id = generateRandomId(16)
+  const encryptedMessage = await cipher.encrypt(message, id)
+
+  return createJsonRpcRequest("encryptedMessage", { payload: Buffer.from(encryptedMessage).toString("base64") }, id)
 }
 
 export async function createEncryptedJsonRpcRequest(
   method: string,
   params: any,
-  sharedSecret: Uint8Array,
-  nonce: string
+  cipher: SessionCipher
 ): Promise<JsonRpcRequest> {
   const message = JSON.stringify({ method, params: params || {} })
   const compressed = deflate(message)
   const messageToEncrypt = JSON.stringify({ data: Buffer.from(compressed).toString("base64") })
   log(`Compressed message from ${message.length} bytes to ${messageToEncrypt.length} bytes`)
 
-  const encryptedMessage = await encrypt(messageToEncrypt, sharedSecret, nonce)
-  return createJsonRpcRequest("encryptedMessage", { payload: Buffer.from(encryptedMessage).toString("base64") })
+  return createEncryptedMessageRequest(messageToEncrypt, cipher)
 }
 
 export async function getEncryptedJsonPayload(
   method: string,
   params: any,
-  sharedSecret: Uint8Array,
-  nonce: string
+  cipher: SessionCipher
 ): Promise<{ chunks: string[]; messageIds: string[] }> {
   // Split the encrypted message into chunks
   const chunks: string[] = []
@@ -62,20 +64,13 @@ export async function getEncryptedJsonPayload(
       const endIndex = Math.min(startIndex + CHUNK_SIZE, compressed.length)
       const chunk = compressed.slice(startIndex, endIndex)
       const messageToEncrypt = JSON.stringify({ method, params: chunk, chunk: { id, index: i, length: numChunks } })
-      const encryptedMessage = await encrypt(messageToEncrypt, sharedSecret, nonce)
-
-      const request = createJsonRpcRequest("encryptedMessage", {
-        payload: Buffer.from(encryptedMessage).toString("base64"),
-      })
+      const request = await createEncryptedMessageRequest(messageToEncrypt, cipher)
       messageIds.push(request.id)
       chunks.push(JSON.stringify(request))
     }
   } else {
     const message = JSON.stringify({ method, params: params || {} })
-    const encryptedMessage = await encrypt(message, sharedSecret, nonce)
-    const request = createJsonRpcRequest("encryptedMessage", {
-      payload: Buffer.from(encryptedMessage).toString("base64"),
-    })
+    const request = await createEncryptedMessageRequest(message, cipher)
     messageIds.push(request.id)
     chunks.push(JSON.stringify(request))
   }
@@ -85,12 +80,11 @@ export async function getEncryptedJsonPayload(
 export async function sendEncryptedJsonRpcRequest(
   method: string,
   params: any,
-  sharedSecret: Uint8Array,
-  nonce: string,
+  cipher: SessionCipher,
   websocket: WebSocketClient
 ): Promise<{ success: boolean; messageIds: string[] }> {
   try {
-    const { chunks, messageIds } = await getEncryptedJsonPayload(method, params, sharedSecret, nonce)
+    const { chunks, messageIds } = await getEncryptedJsonPayload(method, params, cipher)
     for (const payloadChunk of chunks) {
       if (payloadChunk.length > MAX_PAYLOAD_SIZE) {
         // handle chunking payload

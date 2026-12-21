@@ -1,7 +1,7 @@
 import debug from "debug"
 import { inflate } from "pako"
 import { bytesToHex } from "@noble/ciphers/utils"
-import { decrypt, encrypt, getSharedSecret } from "./encryption"
+import { LATEST_ENVELOPE_VERSION, parseEnvelopeVersion, SessionCipher } from "./encryption"
 import { sendEncryptedJsonRpcRequest } from "./json-rpc"
 import { getWebSocketClient, WebSocketClient } from "./websocket"
 import { parseOriginHeader, generateRandomId } from "./utils"
@@ -12,7 +12,7 @@ import {
   PROTOCOL_VERSION,
   NO_ORIGIN_PLACEHOLDER,
 } from "./constants"
-import type { BridgeEventCallback, BridgeOptions, KeyPair } from "./types"
+import type { BridgeEventCallback, BridgeOptions, EnvelopeVersion, KeyPair } from "./types"
 import {
   BridgeEventType,
   BridgeDisconnectedEvent as DisconnectedEvent,
@@ -33,7 +33,9 @@ export class BridgeConnection {
   private bridgeId: string
   public readonly keyPair: KeyPair
   private remotePublicKey?: Uint8Array
-  private sharedSecret?: Uint8Array
+  private cipher?: SessionCipher
+  private envelopeVersion: EnvelopeVersion
+  private minEnvelopeVersion: EnvelopeVersion
   private websocket?: WebSocketClient
   private secureChannelEstablished = false
   private intentionalClose = false
@@ -96,6 +98,8 @@ export class BridgeConnection {
     // Both creator and joiner can control originOnConnect (defaults to true)
     this.originOnConnect = options.originOnConnect ?? true
     if (options.replayFrom) this.lastMessageTimestamp = options.replayFrom
+    this.envelopeVersion = options.envelopeVersion ?? 1
+    this.minEnvelopeVersion = options.minEnvelopeVersion ?? 1
 
     // Initialize event listeners
     this.eventListeners = {
@@ -359,7 +363,7 @@ export class BridgeConnection {
 
     // A replay can deliver live or queued frames ahead of the handshake they were encrypted
     // under. Hold them, unmarked, so the copy the replay brings later is not dropped as a duplicate.
-    if (data.method === "encryptedMessage" && !this.sharedSecret) {
+    if (data.method === "encryptedMessage" && !this.cipher) {
       this.log("Holding encrypted message until the handshake arrives:", data.id)
       this.pendingEncryptedMessages.push(data)
       return
@@ -437,25 +441,32 @@ export class BridgeConnection {
         }
       }
 
-      // Set remote public key
-      this.remotePublicKey = joinerPublicKey
-
-      // Compute shared secret
-      this.sharedSecret = getSharedSecret(this.keyPair.privateKey, joinerPublicKey)
+      // The joiner chooses the envelope version and announces it in the handshake
+      // A handshake that names no version comes from a joiner that only knows version 1
+      const envelopeVersion = data.params.v === undefined ? 1 : parseEnvelopeVersion(data.params.v)
+      if (envelopeVersion < this.minEnvelopeVersion) {
+        throw new Error(`Envelope version ${envelopeVersion} is not accepted`)
+      }
 
       // Decrypt greeting
-      const greeting = await decrypt(Buffer.from(data.params.greeting, "hex"), this.sharedSecret, this.bridgeId)
+      const cipher = SessionCipher.forSession({
+        version: envelopeVersion,
+        role: "creator",
+        bridgeId: this.bridgeId,
+        privateKey: this.keyPair.privateKey,
+        publicKey: this.keyPair.publicKey,
+        remotePublicKey: joinerPublicKey,
+      })
+      const greeting = await cipher.decrypt(Buffer.from(data.params.greeting, "hex"), data.id)
       if (greeting !== "hello") throw new Error("Invalid greeting")
+
+      this.remotePublicKey = joinerPublicKey
+      this.envelopeVersion = envelopeVersion
+      this.cipher = cipher
 
       // Send hello message back to joiner to finalize handshake
       if (this.websocket) {
-        const result = await sendEncryptedJsonRpcRequest(
-          "hello",
-          null,
-          this.sharedSecret,
-          this.bridgeId,
-          this.websocket
-        )
+        const result = await sendEncryptedJsonRpcRequest("hello", null, this.cipher, this.websocket)
         // Track the message IDs we sent
         result.messageIds.forEach((id) => this.seenMessageIds.add(id))
       }
@@ -487,9 +498,9 @@ export class BridgeConnection {
   private async handleEncryptedMessage(data: any): Promise<void> {
     try {
       // decrypt the message
-      if (!this.sharedSecret) throw new Error("Shared secret not available")
+      if (!this.cipher) throw new Error("Shared secret not available")
       const payload = new Uint8Array(Buffer.from(data.params.payload, "base64"))
-      const decrypted = await decrypt(payload, this.sharedSecret, this.bridgeId)
+      const decrypted = await this.cipher.decrypt(payload, data.id)
       const decryptedJson = JSON.parse(decrypted)
       if (!decryptedJson.chunk || decryptedJson.chunk.length == 1) {
         if (decryptedJson.method === "hello" && !this.secureChannelEstablished) {
@@ -706,14 +717,7 @@ export class BridgeConnection {
       await this.emit(BridgeEventType.Error, "Cannot send message: Secure channel not established")
       return false
     }
-    const result = await sendEncryptedJsonRpcRequest(
-      method,
-      params,
-      this.sharedSecret!,
-      // TODO: Make the nonce the JSON id of the outer message
-      this.bridgeId,
-      this.websocket!
-    )
+    const result = await sendEncryptedJsonRpcRequest(method, params, this.cipher!, this.websocket!)
     // Track the message IDs we sent
     result.messageIds.forEach((id) => this.seenMessageIds.add(id))
     return result.success
@@ -789,16 +793,31 @@ export class BridgeConnection {
     if (!this.remotePublicKey) {
       throw new Error("Remote public key not set")
     }
-    this.sharedSecret = getSharedSecret(this.keyPair.privateKey, this.remotePublicKey)
+    this.cipher = SessionCipher.forSession({
+      version: this.envelopeVersion,
+      role: this.role,
+      bridgeId: this.bridgeId,
+      privateKey: this.keyPair.privateKey,
+      publicKey: this.keyPair.publicKey,
+      remotePublicKey: this.remotePublicKey,
+    })
   }
 
   /**
    * Create an encrypted greeting
+   * @param messageId The id of the handshake message that will carry the greeting
    */
-  public async createEncryptedGreeting(): Promise<string> {
-    if (!this.sharedSecret) throw new Error("Shared secret not available")
-    const greeting = await encrypt("hello", this.sharedSecret, this.bridgeId)
+  public async createEncryptedGreeting(messageId: string): Promise<string> {
+    if (!this.cipher) throw new Error("Shared secret not available")
+    const greeting = await this.cipher.encrypt("hello", messageId)
     return Buffer.from(greeting).toString("hex")
+  }
+
+  /**
+   * The envelope version of this session. A creator learns it from the joiner's handshake.
+   */
+  public getEnvelopeVersion(): EnvelopeVersion {
+    return this.envelopeVersion
   }
 
   /**
@@ -817,13 +836,16 @@ export class BridgeConnection {
       const oocParam = this.originOnConnect ? "&ooc" : ""
       // Add a moc (message on connect) parameter if the secure channel is not established yet
       if (!this.isSecureChannelEstablished()) {
-        const greeting = await this.createEncryptedGreeting()
+        const handshakeId = generateRandomId(16)
+        const greeting = await this.createEncryptedGreeting(handshakeId)
+        // A version 1 handshake carries no version, so that creators that predate versions accept it
+        const envelopeVersion = this.envelopeVersion === 1 ? {} : { v: this.envelopeVersion }
         // Create handshake message and encode as base64 for `moc` parameter
         const handshakeMessage = JSON.stringify({
           jsonrpc: "2.0",
-          id: generateRandomId(16),
+          id: handshakeId,
           method: "handshake",
-          params: { pubkey: this.getPublicKey(), greeting: greeting },
+          params: { pubkey: this.getPublicKey(), greeting: greeting, ...envelopeVersion },
         })
         const moc = Buffer.from(handshakeMessage).toString("base64")
         return `${this.bridgeUrl}?id=${this.getBridgeId()}&v=${PROTOCOL_VERSION}&moc=${encodeURIComponent(moc)}${oocParam}`
@@ -883,9 +905,9 @@ export class BridgeConnection {
     }
     const oocParam = this.originOnConnect ? "&ooc" : ""
     if (this.role === "creator") {
-      return `obsidion:${this.getPublicKey()}?d=${bridgeOrigin}&v=${PROTOCOL_VERSION}${oocParam}`
+      return `obsidion:${this.getPublicKey()}?d=${bridgeOrigin}&v=${PROTOCOL_VERSION}&bv=${LATEST_ENVELOPE_VERSION}${oocParam}`
     } else {
-      return `obsidion:${this.getBridgeId()}?d=${bridgeOrigin}&v=${PROTOCOL_VERSION}${oocParam}`
+      return `obsidion:${this.getBridgeId()}?d=${bridgeOrigin}&v=${PROTOCOL_VERSION}&bv=${this.envelopeVersion}${oocParam}`
     }
   }
 
@@ -933,7 +955,7 @@ export class BridgeConnection {
     }
     // Cleanup state variables
     this.secureChannelEstablished = false
-    this.sharedSecret = undefined
+    this.cipher = undefined
     this.remotePublicKey = undefined
     this.pendingEncryptedMessages = []
 
