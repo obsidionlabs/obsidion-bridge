@@ -1,9 +1,9 @@
 import { bytesToHex } from "@noble/ciphers/utils"
 import { BridgeConnection } from "./bridge-connection"
-import { generateECDHKeyPair } from "./encryption"
+import { generateECDHKeyPair, parseEnvelopeVersion } from "./encryption"
 import { WebSocketClient } from "./websocket"
 import debug from "debug"
-import type { KeyPair } from "./types"
+import type { EnvelopeVersion, KeyPair } from "./types"
 import { BridgeDisconnectedEvent, FailedToConnectEvent } from "./types"
 
 /**
@@ -24,6 +24,10 @@ export interface CreateOptions {
   originOnConnect?: boolean
   /** Ask the server for everything sent on this bridge since this time. Use 1 for everything. */
   replayFrom?: number
+  /** The envelope version of the session being resumed. Only used with resume. Defaults to 1. */
+  envelopeVersion?: EnvelopeVersion
+  /** Refuse joiners that use an older envelope version than this. Defaults to 1. */
+  minEnvelopeVersion?: EnvelopeVersion
 }
 
 /**
@@ -39,6 +43,8 @@ export interface JoinOptions {
   bridgeUrl?: string
   originOnConnect?: boolean
   pinOrigin?: boolean
+  /** Defaults to the version in the connection string, or 1 if it names none. */
+  envelopeVersion?: EnvelopeVersion
 }
 
 /**
@@ -63,6 +69,7 @@ export interface BridgeInterface extends Disposable {
   getPublicKey: () => string
   getRemotePublicKey: () => string
   getKeyPair: () => KeyPair
+  getEnvelopeVersion: () => EnvelopeVersion
   // TODO: Deprecate close() and use cleanup() instead
   close: () => void
   cleanup: () => void
@@ -119,6 +126,12 @@ export class Bridge {
       bridgeUrl: options.bridgeUrl,
       originOnConnect: options.originOnConnect ?? true,
       replayFrom: options.replayFrom,
+      envelopeVersion:
+        options.resume && options.envelopeVersion !== undefined
+          ? parseEnvelopeVersion(options.envelopeVersion)
+          : undefined,
+      minEnvelopeVersion:
+        options.minEnvelopeVersion !== undefined ? parseEnvelopeVersion(options.minEnvelopeVersion) : undefined,
     })
 
     // Resume existing bridge session if requested
@@ -153,6 +166,7 @@ export class Bridge {
       bridgeId: connection.getBridgeId(),
       origin: connection.bridgeOrigin,
       getKeyPair: () => connection.keyPair,
+      getEnvelopeVersion: () => connection.getEnvelopeVersion(),
       getPublicKey: () => connection.getPublicKey(),
       // TODO: Deprecate close() and use cleanup() instead
       getRemotePublicKey: () => connection.getRemotePublicKey(),
@@ -183,7 +197,7 @@ export class Bridge {
     const keyPair = options.keyPair || generateECDHKeyPair()
 
     // Parse URL parameters
-    const { domain, pubkey, ooc } = Bridge.parseConnectionString(uri)
+    const { domain, pubkey, ooc, envelopeVersion } = Bridge.parseConnectionString(uri)
 
     // Determine originOnConnect: use explicit option if provided, otherwise use value from connection string
     const originOnConnect = options.originOnConnect !== undefined ? options.originOnConnect : ooc
@@ -204,6 +218,8 @@ export class Bridge {
       bridgeUrl: options.bridgeUrl,
       originOnConnect,
       pinOrigin: options.pinOrigin,
+      envelopeVersion:
+        options.envelopeVersion !== undefined ? parseEnvelopeVersion(options.envelopeVersion) : envelopeVersion,
     })
 
     // Set remote public key
@@ -240,6 +256,7 @@ export class Bridge {
         return connection.bridgeOrigin
       },
       getKeyPair: () => connection.keyPair,
+      getEnvelopeVersion: () => connection.getEnvelopeVersion(),
       getPublicKey: () => connection.getPublicKey(),
       getRemotePublicKey: () => connection.getRemotePublicKey(),
       // TODO: Deprecate close() and use cleanup() instead
@@ -249,7 +266,12 @@ export class Bridge {
     }
   }
 
-  private static parseConnectionString(uri: string): { domain: string; pubkey: string; ooc: boolean } {
+  private static parseConnectionString(uri: string): {
+    domain: string
+    pubkey: string
+    ooc: boolean
+    envelopeVersion: EnvelopeVersion
+  } {
     const parsedUri = new URL(uri)
     const pubkey = parsedUri.pathname
     let domain = parsedUri.searchParams.get("d")
@@ -259,7 +281,13 @@ export class Bridge {
     }
     // Default to https if no protocol is specified
     if (domain !== "nodejs" && !domain.startsWith("http")) domain = "https://" + domain
-    return { domain, pubkey, ooc }
+    // A connection string that names no version comes from a creator that only knows version 1
+    const versions = parsedUri.searchParams.getAll("bv")
+    if (versions.length > 1) {
+      throw new Error("Invalid connection string: more than one envelope version")
+    }
+    const envelopeVersion = versions.length === 1 ? parseEnvelopeVersion(versions[0]) : 1
+    return { domain, pubkey, ooc, envelopeVersion }
   }
 
   /**

@@ -373,6 +373,7 @@ describe("Bridge", () => {
       resume: true,
       keyPair: creator.getKeyPair(),
       remotePublicKey: hexToBytes(creator.getRemotePublicKey()),
+      envelopeVersion: creator.getEnvelopeVersion(),
     })
     await waitForCallback(resumedCreator.onSecureChannelEstablished)
     expect(resumedCreator.isSecureChannelEstablished()).toBe(true)

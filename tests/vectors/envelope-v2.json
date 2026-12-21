@@ -1,0 +1,33 @@
+{
+  "creatorPrivateKey": "0909090909090909090909090909090909090909090909090909090909090909",
+  "creatorPublicKey": "0256b328b30c8bf5839e24058747879408bdb36241dc9c2e7c619faa12b2920967",
+  "joinerPrivateKey": "0707070707070707070707070707070707070707070707070707070707070707",
+  "joinerPublicKey": "02989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f",
+  "keys": {
+    "creator-to-joiner": "2a3a34ab06c75551a8beb5f4a1b1dfa1ba8346cd3be3722bcbcf28c618441298",
+    "joiner-to-creator": "c40d56fc5585814c01dcc7e92532e8d2a9ee698bb05adff2b346bb44a7827071"
+  },
+  "envelopes": [
+    {
+      "direction": "joiner-to-creator",
+      "messageId": "000102030405060708090a0b0c0d0e0f",
+      "nonce": "000000000000000000000001",
+      "plaintext": "hello",
+      "envelope": "02000000000000000000000001820b4c4f78afba6095eed1137a92dbb6698ff63c1c"
+    },
+    {
+      "direction": "creator-to-joiner",
+      "messageId": "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "nonce": "a0a1a2a3a4a5a6a7a8a9aaab",
+      "plaintext": "{\"method\":\"hello\",\"params\":{}}",
+      "envelope": "02a0a1a2a3a4a5a6a7a8a9aaaba3ea0aa7adc1a4d59e34fa89e74f8ddaa0d4448863ee848ef35d74a523bb830c10b4580b53f4ecd73a708cfcc662"
+    },
+    {
+      "direction": "joiner-to-creator",
+      "messageId": "handshake-1",
+      "nonce": "ffffffffffffffffffffffff",
+      "plaintext": "",
+      "envelope": "02ffffffffffffffffffffffff0f683477d32b7eb781860944120231f4"
+    }
+  ]
+}
